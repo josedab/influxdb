@@ -1,4 +1,73 @@
-//! module for query executor
+//! # InfluxDB 3 Query Executor
+//!
+//! This crate implements the query execution layer for InfluxDB 3 Core,
+//! translating SQL and InfluxQL queries into execution plans and running them.
+//!
+//! ## Overview
+//!
+//! The query executor bridges the gap between user queries and the underlying
+//! data stored in memory buffers and Parquet files. It leverages Apache DataFusion
+//! for query planning and execution.
+//!
+//! ## Architecture
+//!
+//! ```text
+//! Query Request → Parser → Planner → Optimizer → Executor → Results
+//!                           ↓
+//!                     Table Providers
+//!                    ↙    ↓    ↘
+//!               Buffer  Parquet  Cache
+//! ```
+//!
+//! ## Key Components
+//!
+//! - [`QueryExecutorImpl`] - Main implementation of query execution
+//! - [`Planner`](query_planner::Planner) - Query planning logic
+//! - Table providers for different data sources
+//!
+//! ## Query Languages
+//!
+//! ### SQL
+//!
+//! Standard SQL queries executed via DataFusion:
+//!
+//! ```sql
+//! SELECT time, host, value
+//! FROM cpu
+//! WHERE time > now() - INTERVAL '1 hour'
+//! ORDER BY time DESC
+//! ```
+//!
+//! ### InfluxQL
+//!
+//! InfluxDB's query language, transpiled to SQL:
+//!
+//! ```influxql
+//! SELECT mean(value)
+//! FROM cpu
+//! WHERE time > now() - 1h
+//! GROUP BY time(5m), host
+//! ```
+//!
+//! ## Special Tables
+//!
+//! The executor provides access to:
+//!
+//! - User tables from write operations
+//! - System tables for metadata queries
+//! - Last-value caches for fast recent data access
+//! - Distinct value caches for fast cardinality queries
+//!
+//! ## Usage
+//!
+//! The query executor is typically used through the server's HTTP API or
+//! FlightSQL interface. Direct usage:
+//!
+//! ```ignore
+//! let executor = QueryExecutorImpl::new(/* ... */);
+//! let results = executor.query_sql("mydb", "SELECT * FROM cpu", None).await?;
+//! ```
+
 mod query_planner;
 
 use crate::query_planner::Planner;

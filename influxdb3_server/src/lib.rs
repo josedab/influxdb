@@ -1,6 +1,68 @@
-//! InfluxDB 3 Core server implementation
+//! # InfluxDB 3 Server
 //!
-//! The server is responsible for handling the HTTP API
+//! This crate implements the HTTP and gRPC server for InfluxDB 3 Core,
+//! handling all client requests for data ingestion and querying.
+//!
+//! ## Overview
+//!
+//! The server provides multiple interfaces for interacting with InfluxDB 3 Core:
+//!
+//! - **HTTP API** - REST endpoints for writes, queries, and administration
+//! - **gRPC/FlightSQL** - Arrow Flight SQL protocol for high-performance queries
+//!
+//! ## Architecture
+//!
+//! ```text
+//! Client Request
+//!       ↓
+//!   TLS Termination (optional)
+//!       ↓
+//!   Authentication
+//!       ↓
+//!   ┌─────────────┬──────────────┐
+//!   │  HTTP API   │   gRPC/Flight │
+//!   └──────┬──────┴───────┬──────┘
+//!          ↓              ↓
+//!      Write Buffer / Query Executor
+//! ```
+//!
+//! ## HTTP Endpoints
+//!
+//! ### Write Operations
+//! - `POST /api/v3/write_lp` - Write line protocol data
+//!
+//! ### Query Operations
+//! - `POST /api/v3/query_sql` - Execute SQL queries
+//! - `POST /api/v3/query_influxql` - Execute InfluxQL queries
+//!
+//! ### Administration
+//! - `POST /api/v3/configure/database` - Create/manage databases
+//! - `POST /api/v3/configure/table` - Create/manage tables
+//! - `GET /health` - Health check endpoint
+//! - `GET /ping` - Ping endpoint with version info
+//!
+//! ## Key Components
+//!
+//! - [`HttpApi`](http::HttpApi) - HTTP request handler
+//! - Flight SQL server for Arrow-based queries
+//! - TLS support for secure connections
+//! - Authentication via bearer tokens
+//!
+//! ## Configuration
+//!
+//! The server is configured via command-line arguments or environment variables:
+//!
+//! - `--http-bind` - HTTP listen address (default: 0.0.0.0:8181)
+//! - `--grpc-bind` - gRPC listen address (default: 0.0.0.0:8082)
+//! - `--tls-cert` / `--tls-key` - TLS certificate and key paths
+//!
+//! ## Usage
+//!
+//! The server is typically started via the `influxdb3` CLI:
+//!
+//! ```bash
+//! influxdb3 serve --object-store file --data-dir ./data
+//! ```
 #![deny(rustdoc::broken_intra_doc_links, rustdoc::bare_urls, rust_2018_idioms)]
 #![warn(
 missing_debug_implementations,

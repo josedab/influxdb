@@ -9,7 +9,38 @@
 
 InfluxDB Core is a database built to collect, process, transform, and store event and time series data. It is ideal for use cases that require real-time ingest and fast query response times to build user interfaces, monitoring, and automation solutions.
 
-Common use cases include:
+## Quick Start
+
+### Build and Run
+
+```bash
+# Build from source
+cargo build --release
+
+# Run the server
+./target/release/influxdb3 serve \
+  --object-store file \
+  --data-dir ./data
+```
+
+### Write Data
+
+```bash
+curl -X POST "http://localhost:8181/api/v3/write_lp?db=mydb" \
+  --data-binary 'cpu,host=server01 value=0.64
+cpu,host=server02 value=0.72'
+```
+
+### Query Data
+
+```bash
+# SQL query
+curl -X POST "http://localhost:8181/api/v3/query_sql" \
+  -H "Content-Type: application/json" \
+  -d '{"db":"mydb","q":"SELECT * FROM cpu WHERE time > now() - INTERVAL '\''1 hour'\''","format":"pretty"}'
+```
+
+## Common Use Cases
 
 - Monitoring sensor data
 - Server monitoring
@@ -18,18 +49,36 @@ Common use cases include:
 - Financial market and trading analytics
 - Behavioral analytics
 
-InfluxDB is optimized for scenarios where near real-time data monitoring is essential and queries 
+InfluxDB is optimized for scenarios where near real-time data monitoring is essential and queries
 need to return quickly to support user experiences such as dashboards and interactive user interfaces.
 
-InfluxDB 3 Core’s feature highlights include:
+## Features
 
 - Diskless architecture with object storage support (or local disk with no dependencies)
 - Fast query response times (under 10ms for last-value queries, or 30ms for distinct metadata)
 - Embedded Python VM for plugins and triggers
 - Parquet file persistence
 - Compatibility with InfluxDB 1.x and 2.x write APIs
-- Compatability with InfluxDB 1.x query API (InfluxQL)
+- Compatibility with InfluxDB 1.x query API (InfluxQL)
 - SQL query engine with support for FlightSQL and HTTP query API
+
+## Architecture
+
+InfluxDB 3 Core uses a modern architecture built on:
+
+- **Apache Arrow** - In-memory columnar data format for fast analytics
+- **Apache DataFusion** - SQL query engine
+- **Apache Parquet** - Compressed columnar storage
+- **Object Storage** - Cloud-native storage backend (S3, GCS, Azure Blob, or local filesystem)
+
+For detailed architecture decisions, see the [Architecture Decision Records](./docs/adr/).
+
+## Documentation
+
+- [User Guide](https://docs.influxdata.com/influxdb3/core/)
+- [API Reference](https://docs.influxdata.com/influxdb3/core/api/)
+- [Architecture Decisions](./docs/adr/)
+- [Contributing](./CONTRIBUTING.md)
 
 ## Project Status
 

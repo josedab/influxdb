@@ -1,3 +1,85 @@
+//! # InfluxDB 3 Client
+//!
+//! A Rust client library for interacting with InfluxDB 3 Core's HTTP API.
+//!
+//! This crate provides a type-safe, ergonomic interface for writing data,
+//! querying data, and managing InfluxDB 3 Core resources programmatically.
+//!
+//! ## Features
+//!
+//! - Write line protocol data with configurable precision
+//! - Query data using SQL or InfluxQL
+//! - Manage databases, tables, and caches
+//! - Configure processing engine plugins and triggers
+//! - TLS support with custom certificates
+//! - Authentication via bearer tokens
+//!
+//! ## Quick Start
+//!
+//! ```no_run
+//! use influxdb3_client::{Client, Precision};
+//!
+//! #[tokio::main]
+//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     // Create a client
+//!     let client = Client::new("http://localhost:8181", None)?;
+//!
+//!     // Write data
+//!     client
+//!         .api_v3_write_lp("mydb")
+//!         .precision(Precision::Second)
+//!         .body("cpu,host=server01 value=0.64")
+//!         .send()
+//!         .await?;
+//!
+//!     // Query data
+//!     let result = client
+//!         .api_v3_query_sql("mydb", "SELECT * FROM cpu")
+//!         .send()
+//!         .await?;
+//!
+//!     println!("Query result: {} bytes", result.len());
+//!     Ok(())
+//! }
+//! ```
+//!
+//! ## Authentication
+//!
+//! If your InfluxDB 3 Core server requires authentication, provide a bearer token:
+//!
+//! ```no_run
+//! # use influxdb3_client::Client;
+//! let client = Client::new("http://localhost:8181", None)?
+//!     .with_auth_token("your-secret-token");
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! ## TLS/SSL
+//!
+//! For secure connections with custom CA certificates:
+//!
+//! ```no_run
+//! # use influxdb3_client::Client;
+//! # use std::path::PathBuf;
+//! let client = Client::new(
+//!     "https://localhost:8181",
+//!     Some(PathBuf::from("/path/to/ca-cert.pem"))
+//! )?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! ## Key Components
+//!
+//! - [`Client`] - The main client for interacting with InfluxDB 3 Core
+//! - [`WriteRequestBuilder`] - Builder for write requests
+//! - [`QueryRequestBuilder`] - Builder for query requests
+//! - [`Precision`] - Timestamp precision for writes
+//!
+//! ## Error Handling
+//!
+//! All operations return a [`Result`] with [`Error`] providing detailed
+//! information about failures, including HTTP status codes and server messages.
+
 use bytes::Bytes;
 use hashbrown::HashMap;
 use influxdb3_catalog::log::{OrderedCatalogBatch, TriggerSettings};

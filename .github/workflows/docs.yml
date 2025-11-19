@@ -1,0 +1,102 @@
+---
+name: "Documentation"
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+  push:
+    branches:
+      - main
+
+jobs:
+  check-docs:
+    name: Check Documentation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-action@stable
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-docs-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Check documentation builds without warnings
+        run: |
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
+        env:
+          CARGO_INCREMENTAL: 0
+
+      - name: Check for broken intra-doc links
+        run: |
+          cargo doc --no-deps --workspace 2>&1 | grep -i "warning" && exit 1 || exit 0
+
+  check-readme:
+    name: Check README
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check README exists
+        run: |
+          if [ ! -f README.md ]; then
+            echo "ERROR: README.md not found"
+            exit 1
+          fi
+
+      - name: Check for required sections
+        run: |
+          for section in "Quick Start" "Features" "License"; do
+            if ! grep -q "## $section" README.md; then
+              echo "WARNING: README.md missing section: $section"
+            fi
+          done
+
+  check-adr:
+    name: Check ADRs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check ADR directory exists
+        run: |
+          if [ ! -d docs/adr ]; then
+            echo "ERROR: docs/adr directory not found"
+            exit 1
+          fi
+
+      - name: Check ADR template exists
+        run: |
+          if [ ! -f docs/adr/template.md ]; then
+            echo "ERROR: docs/adr/template.md not found"
+            exit 1
+          fi
+
+      - name: Validate ADR format
+        run: |
+          for adr in docs/adr/[0-9]*.md; do
+            if [ -f "$adr" ]; then
+              if ! grep -q "## Status" "$adr"; then
+                echo "ERROR: $adr missing Status section"
+                exit 1
+              fi
+              if ! grep -q "## Context" "$adr"; then
+                echo "ERROR: $adr missing Context section"
+                exit 1
+              fi
+              if ! grep -q "## Decision" "$adr"; then
+                echo "ERROR: $adr missing Decision section"
+                exit 1
+              fi
+            fi
+          done
+          echo "All ADRs have required sections"

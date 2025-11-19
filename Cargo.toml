@@ -202,6 +202,7 @@ trogging = { git = "https://github.com/influxdata/influxdb3_core", rev = "c7612d
 [workspace.lints.rust]
 missing_copy_implementations = "deny"
 missing_debug_implementations = "deny"
+missing_docs = "warn"
 rust_2018_idioms = { level = "deny", priority = -1 }
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }
 unreachable_pub = "deny"

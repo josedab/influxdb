@@ -1,3 +1,68 @@
+//! # InfluxDB 3 Processing Engine
+//!
+//! This crate implements the Python-based plugin system for InfluxDB 3 Core,
+//! enabling users to extend the database with custom data processing logic.
+//!
+//! ## Overview
+//!
+//! The processing engine allows users to write Python plugins that can:
+//!
+//! - Process data on write (WAL triggers)
+//! - Run on a schedule (scheduled triggers)
+//! - Perform custom transformations and enrichments
+//! - Integrate with external systems
+//!
+//! ## Architecture
+//!
+//! ```text
+//! Write Request → WAL → Processing Engine → Python Plugin → Output
+//!                        ↓
+//!                   Scheduler → Scheduled Plugin → Output
+//! ```
+//!
+//! ## Key Components
+//!
+//! - [`ProcessingEngineManagerImpl`] - Main manager for plugin lifecycle
+//! - [`PythonEnvironmentManager`](environment::PythonEnvironmentManager) - Manages Python virtual environments
+//! - Plugin types: WAL triggers, scheduled triggers
+//!
+//! ## Plugin Types
+//!
+//! ### WAL Triggers
+//!
+//! Execute when data is written to a specific table:
+//!
+//! ```python
+//! def process_writes(influxdb3_local, table_batches, args):
+//!     for table_batch in table_batches:
+//!         # Process each batch of written data
+//!         pass
+//! ```
+//!
+//! ### Scheduled Triggers
+//!
+//! Execute on a cron schedule:
+//!
+//! ```python
+//! def process_scheduled_call(influxdb3_local, call_time, args):
+//!     # Perform scheduled task
+//!     pass
+//! ```
+//!
+//! ## Usage
+//!
+//! Plugins are configured via the HTTP API or CLI:
+//!
+//! 1. Create a plugin file in the database's plugin directory
+//! 2. Create a trigger that references the plugin
+//! 3. Enable the trigger to start processing
+//!
+//! ## Configuration
+//!
+//! - Plugin files are stored in `{data_dir}/{host_id}/dbs/{db_id}/plugins/`
+//! - Virtual environments are created per database
+//! - Triggers can be enabled/disabled without removing the plugin
+
 use crate::environment::PythonEnvironmentManager;
 use crate::manager::ProcessingEngineError;
 

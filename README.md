@@ -5,6 +5,8 @@
     <img src="assets/influxdb-logo.png" alt="InfluxDB Logo" width="600">
   </picture>
  <p>
+
+[![Coverage](https://codecov.io/gh/influxdata/influxdb/branch/main/graph/badge.svg)](https://codecov.io/gh/influxdata/influxdb)
 </div>
 
 InfluxDB Core is a database built to collect, process, transform, and store event and time series data. It is ideal for use cases that require real-time ingest and fast query response times to build user interfaces, monitoring, and automation solutions.

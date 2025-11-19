@@ -1,0 +1,10 @@
+[coverage]
+# Exclude test utilities and generated code
+exclude = [
+    "influxdb3_test_helpers/*",
+    "influxdb3_load_generator/*",
+    "*/tests/*",
+]
+
+# Include all workspace crates
+include = ["influxdb3*", "iox_query_influxql_rewrite", "object_store_utils"]

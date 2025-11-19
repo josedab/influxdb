@@ -141,6 +141,62 @@ the `TEST_LOG` environment variable, for example:
 TEST_LOG= cargo nextest run -p influxdb3 --nocapture
 ```
 
+### Test Coverage
+
+We use [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov) to measure test coverage. Coverage reports are automatically generated in CI and uploaded to [Codecov](https://codecov.io/gh/influxdata/influxdb).
+
+#### Installing cargo-llvm-cov
+
+```shell
+cargo install cargo-llvm-cov
+```
+
+You also need the LLVM tools component:
+
+```shell
+rustup component add llvm-tools-preview
+```
+
+#### Running Coverage Locally
+
+Generate an HTML coverage report and open it in your browser:
+
+```shell
+cargo llvm-cov --workspace --html --open
+```
+
+Generate coverage for a specific crate:
+
+```shell
+cargo llvm-cov -p influxdb3_write --html
+```
+
+Show which lines are not covered:
+
+```shell
+cargo llvm-cov --workspace --show-missing-lines
+```
+
+Generate a coverage report in lcov format (useful for IDE integrations):
+
+```shell
+cargo llvm-cov --workspace --lcov --output-path lcov.info
+```
+
+#### Coverage Targets
+
+We aim for the following coverage targets for core crates:
+
+| Crate | Target |
+|-------|--------|
+| influxdb3_write | 75% |
+| influxdb3_query_executor | 70% |
+| influxdb3_catalog | 70% |
+| influxdb3_wal | 75% |
+| influxdb3_server | 60% |
+
+When submitting PRs, please ensure your changes include appropriate test coverage. Codecov will comment on PRs with coverage information.
+
 ### Running `rustfmt` and `clippy`
 
 CI will check the code formatting with [`rustfmt`] and Rust best practices with [`clippy`].

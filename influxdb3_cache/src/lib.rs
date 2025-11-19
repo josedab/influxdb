@@ -2,6 +2,7 @@
 
 pub mod distinct_cache;
 pub mod last_cache;
+pub mod local_cache;
 pub mod parquet_cache;
 
 #[cfg(test)]

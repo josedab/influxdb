@@ -7,6 +7,7 @@ use influxdb3_authz::TokenAuthenticator;
 use influxdb3_cache::{
     distinct_cache::DistinctCacheProvider,
     last_cache::{self, LastCacheProvider},
+    local_cache::create_and_load_local_cached_obj_store,
     parquet_cache::create_cached_obj_store_and_oracle,
 };
 use influxdb3_catalog::{CatalogError, catalog::Catalog};
@@ -427,6 +428,55 @@ pub struct Config {
     )]
     pub parquet_mem_cache_query_path_duration: humantime::Duration,
 
+    /// Enable the local SSD cache tier. This adds a disk-based cache between memory and object storage.
+    #[clap(
+        long = "local-cache-enabled",
+        env = "INFLUXDB3_LOCAL_CACHE_ENABLED",
+        default_value_t = false,
+        action
+    )]
+    pub local_cache_enabled: bool,
+
+    /// Directory for the local SSD cache.
+    #[clap(
+        long = "local-cache-dir",
+        env = "INFLUXDB3_LOCAL_CACHE_DIR",
+        default_value = "/var/lib/influxdb3/cache",
+        action
+    )]
+    pub local_cache_dir: PathBuf,
+
+    /// Maximum size of the local SSD cache in gigabytes.
+    #[clap(
+        long = "local-cache-size-gb",
+        env = "INFLUXDB3_LOCAL_CACHE_SIZE_GB",
+        default_value = "10",
+        action
+    )]
+    pub local_cache_size_gb: u64,
+
+    /// The percentage of entries to prune during a prune operation on the local SSD cache.
+    ///
+    /// This must be a number between 0 and 1.
+    #[clap(
+        long = "local-cache-prune-percentage",
+        env = "INFLUXDB3_LOCAL_CACHE_PRUNE_PERCENTAGE",
+        default_value = "0.1",
+        action
+    )]
+    pub local_cache_prune_percentage: ParquetCachePrunePercent,
+
+    /// The interval on which to check if the local SSD cache needs to be pruned.
+    ///
+    /// Enter as a human-readable time, e.g., "1s", "100ms", "1m", etc.
+    #[clap(
+        long = "local-cache-prune-interval",
+        env = "INFLUXDB3_LOCAL_CACHE_PRUNE_INTERVAL",
+        default_value = "60s",
+        action
+    )]
+    pub local_cache_prune_interval: humantime::Duration,
+
     /// The interval on which to evict expired entries from the Last-N-Value cache, expressed as a
     /// human-readable time, e.g., "20s", "1m", "1h".
     #[clap(
@@ -787,7 +837,35 @@ pub async fn command(config: Config, user_params: HashMap<String, String>) -> Re
         config.object_store_config.bucket.as_ref(),
     ));
 
-    // setup cached object store:
+    // setup local SSD cache if enabled (sits between metrics and memory cache):
+    let object_store: Arc<dyn ObjectStore> = if config.local_cache_enabled {
+        info!(
+            cache_dir = %config.local_cache_dir.display(),
+            max_size_gb = config.local_cache_size_gb,
+            "Enabling local SSD cache"
+        );
+        match create_and_load_local_cached_obj_store(
+            object_store,
+            Arc::clone(&time_provider) as _,
+            Arc::clone(&metrics),
+            config.local_cache_dir.clone(),
+            config.local_cache_size_gb * 1024 * 1024 * 1024, // Convert GB to bytes
+            config.local_cache_prune_percentage.into(),
+            config.local_cache_prune_interval.into(),
+        )
+        .await
+        {
+            Ok(store) => store,
+            Err(e) => {
+                warn!("Failed to initialize local SSD cache, continuing without it: {}", e);
+                object_store
+            }
+        }
+    } else {
+        object_store
+    };
+
+    // setup cached object store (in-memory):
     let (object_store, parquet_cache) = if !config.disable_parquet_mem_cache {
         let (object_store, parquet_cache) = create_cached_obj_store_and_oracle(
             object_store,

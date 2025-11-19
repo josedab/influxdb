@@ -10,6 +10,7 @@ license.workspace = true
 data_types.workspace = true
 iox_time.workspace = true
 influxdb-line-protocol = { workspace = true }
+metric.workspace = true
 observability_deps.workspace = true
 schema.workspace =  true
 

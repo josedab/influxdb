@@ -22,11 +22,12 @@ use serde_with::serde_as;
 use std::cmp::Ordering;
 use std::fmt::Debug;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::Duration;
 use std::{any::Any, num::ParseIntError};
 use thiserror::Error;
-use tokio::sync::{OwnedSemaphorePermit, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, oneshot};
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -56,6 +57,112 @@ pub enum Error {
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// A receipt for a WAL write operation that allows callers to wait for durability
+/// or check if the write has been persisted.
+#[derive(Debug, Clone)]
+pub struct WalReceipt {
+    /// Notifier that signals when the write is durable
+    notifier: Arc<Notify>,
+    /// The sequence number of this write
+    pub sequence: WalFileSequenceNumber,
+    /// Whether the write has been flushed to storage
+    is_durable: Arc<AtomicBool>,
+}
+
+impl WalReceipt {
+    /// Create a new WalReceipt
+    pub fn new(notifier: Arc<Notify>, sequence: WalFileSequenceNumber) -> Self {
+        Self {
+            notifier,
+            sequence,
+            is_durable: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Wait for the write to be durable
+    pub async fn wait(&self) -> Result<(), Error> {
+        if self.is_durable() {
+            return Ok(());
+        }
+        self.notifier.notified().await;
+        Ok(())
+    }
+
+    /// Check if the write is durable without blocking
+    pub fn is_durable(&self) -> bool {
+        self.is_durable.load(AtomicOrdering::SeqCst)
+    }
+
+    /// Mark the write as durable (called internally after flush)
+    pub(crate) fn mark_durable(&self) {
+        self.is_durable.store(true, AtomicOrdering::SeqCst);
+        self.notifier.notify_waiters();
+    }
+}
+
+/// Durability modes for WAL writes
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DurabilityMode {
+    /// Wait for batch flush (default behavior)
+    /// Returns after the write is batched with others and flushed to storage
+    #[default]
+    Batched,
+
+    /// Trigger immediate flush
+    /// Forces the WAL buffer to flush immediately after this write
+    Immediate,
+
+    /// Return immediately without waiting for persistence
+    /// Data may be lost if the system crashes before the next flush
+    Async,
+}
+
+/// Shared state for tracking pending bytes in the WAL buffer
+#[derive(Debug)]
+pub struct WalBatchState {
+    /// Current number of pending bytes
+    pending_bytes: AtomicU64,
+    /// Current number of pending operations
+    pending_ops: AtomicU64,
+}
+
+impl Default for WalBatchState {
+    fn default() -> Self {
+        Self {
+            pending_bytes: AtomicU64::new(0),
+            pending_ops: AtomicU64::new(0),
+        }
+    }
+}
+
+impl WalBatchState {
+    /// Get the current pending bytes
+    pub fn pending_bytes(&self) -> u64 {
+        self.pending_bytes.load(AtomicOrdering::SeqCst)
+    }
+
+    /// Get the current pending operations
+    pub fn pending_ops(&self) -> u64 {
+        self.pending_ops.load(AtomicOrdering::SeqCst)
+    }
+
+    /// Add bytes to pending count
+    pub fn add_bytes(&self, bytes: u64) {
+        self.pending_bytes.fetch_add(bytes, AtomicOrdering::SeqCst);
+    }
+
+    /// Add ops to pending count
+    pub fn add_ops(&self, ops: u64) {
+        self.pending_ops.fetch_add(ops, AtomicOrdering::SeqCst);
+    }
+
+    /// Reset counters after flush
+    pub fn reset(&self) {
+        self.pending_bytes.store(0, AtomicOrdering::SeqCst);
+        self.pending_ops.store(0, AtomicOrdering::SeqCst);
+    }
+}
 
 #[async_trait]
 pub trait Wal: Debug + Send + Sync + 'static {
@@ -145,6 +252,10 @@ pub struct WalConfig {
     pub snapshot_size: usize,
     /// Fail on error when replaying corrupt WAL files
     pub wal_replay_fail_on_error: bool,
+    /// Maximum bytes per batch before triggering a flush (default: 10MB)
+    pub max_batch_bytes: usize,
+    /// Maximum pending bytes before forcing a flush due to memory pressure (default: 50MB)
+    pub max_pending_bytes: usize,
 }
 
 impl WalConfig {
@@ -155,6 +266,8 @@ impl WalConfig {
             flush_interval: Duration::from_millis(10),
             snapshot_size: 100,
             wal_replay_fail_on_error: false,
+            max_batch_bytes: 1024 * 1024,      // 1MB for tests
+            max_pending_bytes: 5 * 1024 * 1024, // 5MB for tests
         }
     }
 }
@@ -167,6 +280,8 @@ impl Default for WalConfig {
             flush_interval: Duration::from_secs(1),
             snapshot_size: 600,
             wal_replay_fail_on_error: false,
+            max_batch_bytes: 10 * 1024 * 1024,      // 10MB default
+            max_pending_bytes: 50 * 1024 * 1024,    // 50MB default
         }
     }
 }
@@ -277,6 +392,15 @@ impl WalOp {
             WalOp::Noop(_) => None,
         }
     }
+
+    /// Estimate the size of this operation in bytes
+    /// This is an approximation used for batching decisions
+    pub fn estimated_size(&self) -> usize {
+        match self {
+            WalOp::Write(batch) => batch.estimated_size(),
+            WalOp::Noop(_) => 16, // Small fixed size for noop
+        }
+    }
 }
 
 #[serde_as]
@@ -339,6 +463,21 @@ impl WriteBatch {
             }
         }
     }
+
+    /// Estimate the size of this WriteBatch in bytes
+    /// This is an approximation used for batching decisions
+    pub fn estimated_size(&self) -> usize {
+        let mut size = 0;
+        // Base overhead for the struct
+        size += 64; // catalog_sequence, database_id, timestamps, Arc overhead
+        size += self.database_name.len();
+
+        for (_, table_chunks) in self.table_chunks.iter() {
+            size += 32; // TableId and TableChunks overhead
+            size += table_chunks.estimated_size();
+        }
+        size
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -371,6 +510,53 @@ impl TableChunks {
             .values()
             .map(|c| c.rows.len())
             .sum()
+    }
+
+    /// Estimate the size of this TableChunks in bytes
+    pub fn estimated_size(&self) -> usize {
+        let mut size = 16; // min_time, max_time
+        for (_, chunk) in &self.chunk_time_to_chunk {
+            size += 8; // chunk_time key
+            size += chunk.estimated_size();
+        }
+        size
+    }
+}
+
+impl TableChunk {
+    /// Estimate the size of this TableChunk in bytes
+    pub fn estimated_size(&self) -> usize {
+        self.rows.iter().map(|r| r.estimated_size()).sum()
+    }
+}
+
+impl Row {
+    /// Estimate the size of this Row in bytes
+    pub fn estimated_size(&self) -> usize {
+        let mut size = 8; // time field
+        for field in &self.fields {
+            size += field.estimated_size();
+        }
+        size
+    }
+}
+
+impl Field {
+    /// Estimate the size of this Field in bytes
+    pub fn estimated_size(&self) -> usize {
+        8 + self.value.estimated_size() // ColumnId + value
+    }
+}
+
+impl FieldData {
+    /// Estimate the size of this FieldData in bytes
+    pub fn estimated_size(&self) -> usize {
+        match self {
+            FieldData::Timestamp(_) => 8,
+            FieldData::Key(s) | FieldData::Tag(s) | FieldData::String(s) => 24 + s.len(),
+            FieldData::Integer(_) | FieldData::UInteger(_) | FieldData::Float(_) => 8,
+            FieldData::Boolean(_) => 1,
+        }
     }
 }
 

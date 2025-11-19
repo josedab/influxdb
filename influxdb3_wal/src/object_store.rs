@@ -1,8 +1,8 @@
 use crate::snapshot_tracker::{SnapshotTracker, WalPeriod};
 use crate::{NoopDetails, serialize::verify_file_type_and_deserialize};
 use crate::{
-    SnapshotDetails, SnapshotSequenceNumber, Wal, WalConfig, WalContents, WalFileNotifier,
-    WalFileSequenceNumber, WalOp, WriteBatch, background_wal_flush,
+    DurabilityMode, SnapshotDetails, SnapshotSequenceNumber, Wal, WalConfig, WalContents,
+    WalFileNotifier, WalFileSequenceNumber, WalOp, WalReceipt, WriteBatch, background_wal_flush,
 };
 use bytes::Bytes;
 use data_types::Timestamp;
@@ -10,13 +10,64 @@ use futures_util::stream::StreamExt;
 use hashbrown::HashMap;
 use influxdb3_shutdown::{CancellationToken, ShutdownToken};
 use iox_time::TimeProvider;
+use metric::{Attributes, U64Counter, U64Gauge};
 use object_store::path::{Path, PathPart};
 use object_store::{ObjectStore, PutMode, PutOptions, PutPayload};
 use observability_deps::tracing::{debug, error, info, warn};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 use std::{str::FromStr, sync::Arc};
 use tokio::sync::Mutex;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+
+/// Metrics for WAL batching
+#[derive(Debug, Clone)]
+pub struct WalBatchMetrics {
+    /// Total number of batches flushed
+    pub flush_total: U64Counter,
+    /// Total number of operations batched
+    pub operations_total: U64Counter,
+    /// Total bytes batched
+    pub bytes_total: U64Counter,
+    /// Current pending operations
+    pub pending_operations: U64Gauge,
+    /// Current pending bytes
+    pub pending_bytes: U64Gauge,
+}
+
+impl WalBatchMetrics {
+    pub fn new(registry: &metric::Registry) -> Self {
+        let attrs = Attributes::from([]);
+        Self {
+            flush_total: registry.register_metric::<U64Counter>(
+                "wal_batch_flush_total",
+                "Total number of WAL batch flushes",
+            ).recorder(attrs.clone()),
+            operations_total: registry.register_metric::<U64Counter>(
+                "wal_batch_operations_total",
+                "Total number of operations batched",
+            ).recorder(attrs.clone()),
+            bytes_total: registry.register_metric::<U64Counter>(
+                "wal_batch_bytes_total",
+                "Total bytes batched",
+            ).recorder(attrs.clone()),
+            pending_operations: registry.register_metric::<U64Gauge>(
+                "wal_batch_pending_operations",
+                "Current pending operations in WAL buffer",
+            ).recorder(attrs.clone()),
+            pending_bytes: registry.register_metric::<U64Gauge>(
+                "wal_batch_pending_bytes",
+                "Current pending bytes in WAL buffer",
+            ).recorder(attrs),
+        }
+    }
+
+    /// Create a no-op metrics instance for testing
+    pub fn new_noop() -> Self {
+        let registry = metric::Registry::new();
+        Self::new(&registry)
+    }
+}
 
 #[derive(Debug)]
 pub struct CreateWalObjectStoreArgs<'a> {
@@ -30,6 +81,7 @@ pub struct CreateWalObjectStoreArgs<'a> {
     pub snapshotted_wal_files_to_keep: u64,
     pub shutdown: ShutdownToken,
     pub wal_replay_concurrency_limit: usize,
+    pub metrics: Option<WalBatchMetrics>,
 }
 
 #[derive(Debug)]
@@ -44,6 +96,14 @@ pub struct WalObjectStore {
     snapshotted_wal_files_to_keep: u64,
     wal_remover: WalFileRemover,
     shutdown_token: CancellationToken,
+    /// Channel to trigger immediate flushes
+    flush_sender: mpsc::Sender<()>,
+    /// Configuration for the WAL
+    config: WalConfig,
+    /// Metrics for WAL batching
+    metrics: WalBatchMetrics,
+    /// Current pending bytes (shared for memory pressure checks)
+    pending_bytes: Arc<AtomicU64>,
 }
 
 impl WalObjectStore {
@@ -61,6 +121,7 @@ impl WalObjectStore {
             snapshotted_wal_files_to_keep,
             shutdown,
             wal_replay_concurrency_limit,
+            metrics,
         }: CreateWalObjectStoreArgs<'a>,
     ) -> Result<Arc<Self>, crate::Error> {
         let node_identifier = node_identifier_prefix.to_string();
@@ -78,6 +139,7 @@ impl WalObjectStore {
             &all_wal_file_paths,
             snapshotted_wal_files_to_keep,
             shutdown.clone_cancellation_token(),
+            metrics,
         );
 
         wal.replay(
@@ -105,9 +167,13 @@ impl WalObjectStore {
         all_wal_file_paths: &[Path],
         num_wal_files_to_keep: u64,
         shutdown_token: CancellationToken,
+        metrics: Option<WalBatchMetrics>,
     ) -> Self {
         let wal_file_sequence_number = last_wal_sequence_number.unwrap_or_default().next();
         let oldest_wal_file_num = oldest_wal_file_num(all_wal_file_paths);
+        let (flush_sender, _flush_receiver) = mpsc::channel(1);
+        let pending_bytes = Arc::new(AtomicU64::new(0));
+        let metrics = metrics.unwrap_or_else(WalBatchMetrics::new_noop);
 
         Self {
             object_store,
@@ -122,8 +188,11 @@ impl WalObjectStore {
                     wal_file_sequence_number,
                     op_limit: config.max_write_buffer_size,
                     op_count: 0,
+                    byte_count: 0,
+                    byte_limit: config.max_batch_bytes,
                     database_to_write_batch: Default::default(),
                     write_op_responses: vec![],
+                    write_receipts: vec![],
                     no_op: None,
                 },
                 SnapshotTracker::new(
@@ -140,7 +209,77 @@ impl WalObjectStore {
                 }),
             },
             shutdown_token,
+            flush_sender,
+            config,
+            metrics,
+            pending_bytes,
         }
+    }
+
+    /// Force an immediate flush of the WAL buffer
+    pub async fn force_flush(&self) -> crate::Result<(), crate::Error> {
+        self.flush_buffer(false).await;
+        Ok(())
+    }
+
+    /// Get the current pending bytes in the WAL buffer
+    pub fn pending_bytes(&self) -> u64 {
+        self.pending_bytes.load(AtomicOrdering::SeqCst)
+    }
+
+    /// Write operations with a specific durability mode
+    pub async fn write_ops_with_durability(
+        &self,
+        ops: Vec<WalOp>,
+        mode: DurabilityMode,
+    ) -> crate::Result<WalReceipt, crate::Error> {
+        // Calculate the size of this write for memory pressure checks
+        let write_size: usize = ops.iter().map(|op| op.estimated_size()).sum();
+
+        // Check memory pressure and force flush if needed
+        let current_pending = self.pending_bytes.load(AtomicOrdering::SeqCst);
+        if current_pending + write_size as u64 > self.config.max_pending_bytes as u64 {
+            debug!(
+                current_pending,
+                write_size,
+                max_pending = self.config.max_pending_bytes,
+                "Memory pressure detected, forcing flush"
+            );
+            self.force_flush().await?;
+        }
+
+        // Create the receipt
+        let notifier = Arc::new(Notify::new());
+        let sequence = {
+            let buffer = self.flush_buffer.lock().await;
+            buffer.wal_buffer.wal_file_sequence_number
+        };
+        let receipt = WalReceipt::new(Arc::clone(&notifier), sequence);
+
+        // Buffer the operations
+        {
+            let mut buffer = self.flush_buffer.lock().await;
+            buffer.wal_buffer.buffer_ops_with_receipt(ops, receipt.clone())?;
+        }
+
+        // Update pending bytes
+        self.pending_bytes.fetch_add(write_size as u64, AtomicOrdering::SeqCst);
+
+        // Handle durability mode
+        match mode {
+            DurabilityMode::Batched => {
+                receipt.wait().await?;
+            }
+            DurabilityMode::Immediate => {
+                self.force_flush().await?;
+                receipt.wait().await?;
+            }
+            DurabilityMode::Async => {
+                // Return immediately without waiting
+            }
+        }
+
+        Ok(receipt)
     }
 
     /// Loads the WAL files in order from object store, calling the file notifier on each one and
@@ -313,7 +452,7 @@ impl WalObjectStore {
         SnapshotDetails,
         OwnedSemaphorePermit,
     )> {
-        let (wal_contents, responses, snapshot) = {
+        let (wal_contents, responses, receipts, byte_count, snapshot) = {
             let mut flush_buffer = self.flush_buffer.lock().await;
             if flush_buffer.wal_buffer.is_empty() && !force_snapshot {
                 return None;
@@ -322,9 +461,13 @@ impl WalObjectStore {
                 .flush_buffer_into_contents_and_responses(force_snapshot)
                 .await
         };
+
+        let ops_count = wal_contents.ops.len();
+
         info!(
             host = self.node_identifier_prefix,
-            n_ops = %wal_contents.ops.len(),
+            n_ops = %ops_count,
+            bytes = %byte_count,
             min_timestamp_ns = %wal_contents.min_timestamp_ns,
             max_timestamp_ns = %wal_contents.max_timestamp_ns,
             wal_file_number = %wal_contents.wal_file_number,
@@ -410,6 +553,16 @@ impl WalObjectStore {
             }
         }
 
+        // Update metrics
+        self.metrics.flush_total.inc(1);
+        self.metrics.operations_total.inc(ops_count as u64);
+        self.metrics.bytes_total.inc(byte_count as u64);
+
+        // Reset pending bytes counter
+        self.pending_bytes.fetch_sub(byte_count as u64, AtomicOrdering::SeqCst);
+        self.metrics.pending_operations.set(0);
+        self.metrics.pending_bytes.set(0);
+
         let wal_contents = Arc::new(wal_contents);
 
         // now that we've persisted this latest notify and start the snapshot, if set
@@ -445,6 +598,11 @@ impl WalObjectStore {
         // send all the responses back to clients
         for response in responses {
             let _ = response.send(WriteResult::Success(()));
+        }
+
+        // Mark all receipts as durable
+        for receipt in receipts {
+            receipt.mark_durable();
         }
 
         snapshot_response
@@ -725,12 +883,14 @@ impl FlushBuffer {
     ) -> (
         WalContents,
         Vec<oneshot::Sender<WriteResult>>,
+        Vec<WalReceipt>,
+        usize,
         Option<(SnapshotDetails, OwnedSemaphorePermit)>,
     ) {
         if force_snapshot && self.wal_buffer.is_empty() {
             self.wal_buffer.add_no_op();
         }
-        let (mut wal_contents, responses) = self.flush_buffer_with_responses(force_snapshot);
+        let (mut wal_contents, responses, receipts, byte_count) = self.flush_buffer_with_responses(force_snapshot);
 
         self.snapshot_tracker.add_wal_period(WalPeriod {
             wal_file_number: wal_contents.wal_file_number,
@@ -746,7 +906,7 @@ impl FlushBuffer {
             None => None,
         };
 
-        (wal_contents, responses, snapshot)
+        (wal_contents, responses, receipts, byte_count, snapshot)
     }
 
     async fn acquire_snapshot_permit(&self) -> OwnedSemaphorePermit {
@@ -760,7 +920,7 @@ impl FlushBuffer {
     fn flush_buffer_with_responses(
         &mut self,
         force_snapshot: bool,
-    ) -> (WalContents, Vec<oneshot::Sender<WriteResult>>) {
+    ) -> (WalContents, Vec<oneshot::Sender<WriteResult>>, Vec<WalReceipt>, usize) {
         // swap out the filled buffer with a new one
         let mut new_buffer = WalBuffer {
             time_provider: Arc::clone(&self.time_provider),
@@ -768,8 +928,11 @@ impl FlushBuffer {
             wal_file_sequence_number: self.wal_buffer.wal_file_sequence_number.next(),
             op_limit: self.wal_buffer.op_limit,
             op_count: 0,
+            byte_count: 0,
+            byte_limit: self.wal_buffer.byte_limit,
             database_to_write_batch: Default::default(),
             write_op_responses: vec![],
+            write_receipts: vec![],
             no_op: None,
         };
         std::mem::swap(&mut self.wal_buffer, &mut new_buffer);
@@ -778,10 +941,11 @@ impl FlushBuffer {
     }
 
     async fn flush_buffer_with_failure(&mut self, error: WriteResult) {
-        let (_, responses) = self.flush_buffer_with_responses(false);
+        let (_, responses, _receipts, _byte_count) = self.flush_buffer_with_responses(false);
         for response in responses {
             let _ = response.send(error.clone());
         }
+        // Note: receipts are not notified on failure - the callers will time out
     }
 }
 
@@ -792,8 +956,14 @@ struct WalBuffer {
     wal_file_sequence_number: WalFileSequenceNumber,
     op_limit: usize,
     op_count: usize,
+    /// Current bytes in the buffer
+    byte_count: usize,
+    /// Maximum bytes before triggering flush
+    byte_limit: usize,
     database_to_write_batch: HashMap<Arc<str>, WriteBatch>,
     write_op_responses: Vec<oneshot::Sender<WriteResult>>,
+    /// Receipts for writes that use the receipt-based API
+    write_receipts: Vec<WalReceipt>,
     no_op: Option<i64>,
 }
 
@@ -812,6 +982,16 @@ impl WalBuffer {
 
     fn is_accepting_writes(&self) -> bool {
         matches!(self.state, WalBufferState::AcceptingWrites)
+    }
+
+    /// Check if the buffer should trigger a flush due to size limits
+    fn should_flush(&self) -> bool {
+        self.op_count >= self.op_limit || self.byte_count >= self.byte_limit
+    }
+
+    /// Get current byte count
+    fn byte_count(&self) -> usize {
+        self.byte_count
     }
 }
 
@@ -848,6 +1028,11 @@ impl WalBuffer {
         }
 
         for op in ops {
+            // Track the size of this operation
+            let op_size = op.estimated_size();
+            self.byte_count += op_size;
+            self.op_count += 1;
+
             match op {
                 WalOp::Write(new_write_batch) => {
                     let db_name = Arc::clone(&new_write_batch.database_name);
@@ -891,10 +1076,25 @@ impl WalBuffer {
         Ok(())
     }
 
+    /// Buffer operations with a receipt for durability tracking
+    fn buffer_ops_with_receipt(
+        &mut self,
+        ops: Vec<WalOp>,
+        receipt: WalReceipt,
+    ) -> crate::Result<(), crate::Error> {
+        if !self.is_accepting_writes() {
+            return Err(crate::Error::Shutdown);
+        }
+        self.write_receipts.push(receipt);
+        self.write_ops_unconfirmed(ops)?;
+
+        Ok(())
+    }
+
     fn into_wal_contents_and_responses(
         self,
         forced_snapshot: bool,
-    ) -> (WalContents, Vec<oneshot::Sender<WriteResult>>) {
+    ) -> (WalContents, Vec<oneshot::Sender<WriteResult>>, Vec<WalReceipt>, usize) {
         // get the min and max data timestamps for writes into this wal file
         let mut min_timestamp_ns = i64::MAX;
         let mut max_timestamp_ns = i64::MIN;
@@ -919,6 +1119,8 @@ impl WalBuffer {
             max_timestamp_ns = time + 1;
         }
 
+        let byte_count = self.byte_count;
+
         (
             WalContents {
                 persist_timestamp_ms: self.time_provider.now().timestamp_millis(),
@@ -929,6 +1131,8 @@ impl WalBuffer {
                 snapshot: None,
             },
             self.write_op_responses,
+            self.write_receipts,
+            byte_count,
         )
     }
 }
@@ -1044,6 +1248,7 @@ mod tests {
             &paths,
             1,
             CancellationToken::new(),
+            None,
         );
 
         let db_name: Arc<str> = "db1".into();
@@ -1256,6 +1461,7 @@ mod tests {
             &paths,
             1,
             CancellationToken::new(),
+            None,
         );
         assert_eq!(
             replay_wal.load_existing_wal_file_paths(
@@ -1420,6 +1626,7 @@ mod tests {
             &paths,
             1,
             CancellationToken::new(),
+            None,
         );
         assert_eq!(
             replay_wal
@@ -1469,6 +1676,7 @@ mod tests {
             &paths,
             10,
             CancellationToken::new(),
+            None,
         );
 
         assert!(wal.flush_buffer(false).await.is_none());
@@ -1488,12 +1696,15 @@ mod tests {
             wal_file_sequence_number: WalFileSequenceNumber(0),
             op_limit: 10,
             op_count: 0,
+            byte_count: 0,
+            byte_limit: 1024 * 1024,
             database_to_write_batch: Default::default(),
             write_op_responses: vec![],
+            write_receipts: vec![],
             no_op: None,
         };
         time_provider.set(Time::from_timestamp_millis(1234).unwrap());
-        let (wal_contents, _) = wal_buffer.into_wal_contents_and_responses(false);
+        let (wal_contents, _, _, _) = wal_buffer.into_wal_contents_and_responses(false);
         assert_eq!(1234, wal_contents.persist_timestamp_ms);
     }
 
@@ -1511,8 +1722,11 @@ mod tests {
                 wal_file_sequence_number: WalFileSequenceNumber(0),
                 op_limit: 10,
                 op_count: 0,
+                byte_count: 0,
+                byte_limit: 1024 * 1024,
                 database_to_write_batch: Default::default(),
                 write_op_responses: vec![],
+                write_receipts: vec![],
                 no_op: None,
             },
             snapshot_tracker,
@@ -1557,7 +1771,7 @@ mod tests {
 
         // wal buffer not empty, force snapshot set => snapshot (empty wal buffer
         // content then snapshot immediately)
-        let (_, _, maybe_snapshot) = flush_buffer
+        let (_, _, _, _, maybe_snapshot) = flush_buffer
             .flush_buffer_into_contents_and_responses(true)
             .await;
         let (snapshot_details, _) = maybe_snapshot.unwrap();
@@ -1614,7 +1828,7 @@ mod tests {
             })])
             .unwrap();
 
-        let (wal_contents, _, maybe_snapshot) = flush_buffer
+        let (wal_contents, _, _, _, maybe_snapshot) = flush_buffer
             .flush_buffer_into_contents_and_responses(false)
             .await;
 
@@ -1627,7 +1841,7 @@ mod tests {
         // if it has wal periods
         assert!(flush_buffer.wal_buffer.is_empty());
 
-        let (wal_contents, _, maybe_snapshot) = flush_buffer
+        let (wal_contents, _, _, _, maybe_snapshot) = flush_buffer
             .flush_buffer_into_contents_and_responses(true)
             .await;
 
@@ -1688,6 +1902,7 @@ mod tests {
             &[],
             1,
             CancellationToken::new(),
+            None,
         );
 
         {}
@@ -1832,6 +2047,7 @@ mod tests {
             &all_paths,
             10,
             CancellationToken::new(),
+            None,
         );
 
         let snapshot_details = SnapshotDetails {

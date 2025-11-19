@@ -3,6 +3,7 @@
 pub mod distinct_cache;
 pub mod last_cache;
 pub mod parquet_cache;
+pub mod query_cache;
 
 #[cfg(test)]
 mod test_helpers;

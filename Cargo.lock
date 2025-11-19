@@ -3191,6 +3191,7 @@ dependencies = [
  "influxdb3_wal",
  "influxdb3_write",
  "insta",
+ "iox_query_params",
  "iox_time",
  "metric",
  "object_store",
@@ -3202,6 +3203,7 @@ dependencies = [
  "test-log",
  "thiserror 1.0.69",
  "tokio",
+ "twox-hash",
 ]
 
 [[package]]
@@ -7587,6 +7589,9 @@ name = "twox-hash"
 version = "2.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ea3136b675547379c4bd395ca6b938e5ad3c3d20fad76e7fe85f9e0d011419c"
+dependencies = [
+ "rand 0.9.2",
+]
 
 [[package]]
 name = "typenum"

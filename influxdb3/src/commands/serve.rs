@@ -8,6 +8,7 @@ use influxdb3_cache::{
     distinct_cache::DistinctCacheProvider,
     last_cache::{self, LastCacheProvider},
     parquet_cache::create_cached_obj_store_and_oracle,
+    query_cache::{QueryCacheConfig, QueryCacheMetrics, QueryCacheProvider},
 };
 use influxdb3_catalog::{CatalogError, catalog::Catalog};
 use influxdb3_clap_blocks::plugins::{PackageManager, ProcessingEngineConfig};
@@ -446,6 +447,45 @@ pub struct Config {
         action
     )]
     pub distinct_cache_eviction_interval: humantime::Duration,
+
+    /// Enable query result caching. By default, the cache is disabled.
+    ///
+    /// When enabled, repeated identical queries will be served from cache,
+    /// reducing latency and compute usage for dashboard and monitoring workloads.
+    #[clap(
+        long = "query-cache-enabled",
+        env = "INFLUXDB3_QUERY_CACHE_ENABLED",
+        default_value_t = false,
+        action
+    )]
+    pub query_cache_enabled: bool,
+
+    /// Maximum number of entries in the query result cache.
+    #[clap(
+        long = "query-cache-max-entries",
+        env = "INFLUXDB3_QUERY_CACHE_MAX_ENTRIES",
+        default_value_t = 1000,
+        action
+    )]
+    pub query_cache_max_entries: usize,
+
+    /// Maximum size of the query result cache in megabytes.
+    #[clap(
+        long = "query-cache-max-mb",
+        env = "INFLUXDB3_QUERY_CACHE_MAX_MB",
+        default_value_t = 100,
+        action
+    )]
+    pub query_cache_max_mb: usize,
+
+    /// Time-to-live for query cache entries in seconds.
+    #[clap(
+        long = "query-cache-ttl-seconds",
+        env = "INFLUXDB3_QUERY_CACHE_TTL_SECONDS",
+        default_value_t = 60,
+        action
+    )]
+    pub query_cache_ttl_seconds: u64,
 
     /// The processing engine config.
     #[clap(flatten)]
@@ -1067,6 +1107,16 @@ pub async fn command(config: Config, user_params: HashMap<String, String>) -> Re
         );
     }
 
+    // Create query cache provider
+    let query_cache_config = QueryCacheConfig {
+        enabled: config.query_cache_enabled,
+        max_entries: config.query_cache_max_entries,
+        max_bytes: config.query_cache_max_mb * 1024 * 1024,
+        ttl: std::time::Duration::from_secs(config.query_cache_ttl_seconds),
+    };
+    let query_cache_metrics = Arc::new(QueryCacheMetrics::new(Arc::clone(&metrics)));
+    let query_cache = Arc::new(QueryCacheProvider::new(query_cache_config, query_cache_metrics));
+
     let query_executor = Arc::new(QueryExecutorImpl::new(CreateQueryExecutorArgs {
         catalog: write_buffer.catalog(),
         write_buffer: Arc::clone(&write_buffer),
@@ -1080,6 +1130,7 @@ pub async fn command(config: Config, user_params: HashMap<String, String>) -> Re
         started_with_auth: !config.without_auth,
         time_provider: Arc::clone(&time_provider) as _,
         processing_engine: None,
+        query_cache,
     }));
 
     let listener = TcpListener::bind(*config.http_bind_address)

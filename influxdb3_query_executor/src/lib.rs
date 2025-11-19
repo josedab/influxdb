@@ -22,6 +22,7 @@ use datafusion_util::config::DEFAULT_SCHEMA;
 use influxdb_influxql_parser::statement::Statement;
 use influxdb3_cache::distinct_cache::{DISTINCT_CACHE_UDTF_NAME, DistinctCacheFunction};
 use influxdb3_cache::last_cache::{LAST_CACHE_UDTF_NAME, LastCacheFunction};
+use influxdb3_cache::query_cache::{QueryCache, QueryCacheConfig, QueryCacheKey, QueryCacheProvider};
 use influxdb3_catalog::catalog::{Catalog, DatabaseSchema, TableDefinition};
 use influxdb3_internal_api::query_executor::{QueryExecutor, QueryExecutorError};
 use influxdb3_processing_engine::ProcessingEngineManagerImpl;
@@ -68,6 +69,7 @@ pub struct QueryExecutorImpl {
     sys_events_store: Arc<SysEventStore>,
     started_with_auth: bool,
     processing_engine: Arc<RwLock<Option<Arc<ProcessingEngineManagerImpl>>>>,
+    query_cache: Arc<QueryCacheProvider>,
 }
 
 impl Clone for QueryExecutorImpl {
@@ -83,6 +85,7 @@ impl Clone for QueryExecutorImpl {
             sys_events_store: Arc::clone(&self.sys_events_store),
             started_with_auth: self.started_with_auth,
             processing_engine: Arc::clone(&self.processing_engine),
+            query_cache: Arc::clone(&self.query_cache),
         }
     }
 }
@@ -101,6 +104,7 @@ pub struct CreateQueryExecutorArgs {
     pub sys_events_store: Arc<SysEventStore>,
     pub started_with_auth: bool,
     pub processing_engine: Option<Arc<ProcessingEngineManagerImpl>>,
+    pub query_cache: Arc<QueryCacheProvider>,
 }
 
 impl QueryExecutorImpl {
@@ -117,6 +121,7 @@ impl QueryExecutorImpl {
             started_with_auth,
             time_provider,
             processing_engine,
+            query_cache,
         }: CreateQueryExecutorArgs,
     ) -> Self {
         let semaphore_metrics = Arc::new(AsyncSemaphoreMetrics::new(
@@ -137,7 +142,13 @@ impl QueryExecutorImpl {
             sys_events_store,
             started_with_auth,
             processing_engine: Arc::new(RwLock::new(processing_engine)),
+            query_cache,
         }
+    }
+
+    /// Get the query cache provider
+    pub fn query_cache(&self) -> &Arc<QueryCacheProvider> {
+        &self.query_cache
     }
 
     pub fn set_processing_engine(&self, processing_engine: Arc<ProcessingEngineManagerImpl>) {
@@ -155,6 +166,8 @@ impl QueryExecutor for QueryExecutorImpl {
         span_ctx: Option<SpanContext>,
         external_span_ctx: Option<RequestLogContext>,
     ) -> Result<SendableRecordBatchStream, QueryExecutorError> {
+        use futures::TryStreamExt;
+
         info!(%database, %query, ?params, "executing sql query");
         let db = self.get_db_namespace(database, &span_ctx).await?;
         let span_ctxt = span_ctx
@@ -163,15 +176,54 @@ impl QueryExecutor for QueryExecutorImpl {
         let mut recorder = SpanRecorder::new(span_ctxt);
         recorder.set_metadata("query", MetaValue::String(query.to_string().into()));
 
-        query_database_sql(
-            db,
-            query,
-            params,
-            span_ctx,
-            external_span_ctx,
-            Arc::clone(&self.telemetry_store),
-        )
-        .await
+        let effective_params = params.clone().unwrap_or_default();
+
+        // Check if caching is enabled and the query is cacheable
+        if self.query_cache.is_enabled() && QueryCache::should_cache(query) {
+            let cache_key = QueryCacheKey::from_query(database, query, &effective_params);
+
+            // Check cache first
+            if let Some(entry) = self.query_cache.get(&cache_key) {
+                debug!(%database, %query, "query cache hit");
+                // Return cached result as a stream
+                return Ok(Box::pin(MemoryStream::new(entry.batches.clone())));
+            }
+
+            // Cache miss - execute query
+            debug!(%database, %query, "query cache miss, executing query");
+            let stream = query_database_sql(
+                db,
+                query,
+                params,
+                span_ctx,
+                external_span_ctx,
+                Arc::clone(&self.telemetry_store),
+            )
+            .await?;
+
+            // Collect batches for caching
+            let batches: Vec<RecordBatch> = stream
+                .try_collect()
+                .await
+                .map_err(QueryExecutorError::ExecuteStream)?;
+
+            // Cache the result (with empty table IDs for now - proper invalidation would need query analysis)
+            self.query_cache.put(cache_key, batches.clone(), vec![]);
+
+            // Return as a new stream
+            Ok(Box::pin(MemoryStream::new(batches)))
+        } else {
+            // Caching disabled or query not cacheable
+            query_database_sql(
+                db,
+                query,
+                params,
+                span_ctx,
+                external_span_ctx,
+                Arc::clone(&self.telemetry_store),
+            )
+            .await
+        }
     }
 
     async fn query_influxql(
@@ -964,6 +1016,12 @@ mod tests {
             false.to_string(),
         );
         let datafusion_config = Arc::new(datafusion_config);
+
+        // Create query cache provider (disabled for tests by default)
+        let query_cache_config = QueryCacheConfig::default();
+        let query_cache_metrics = Arc::new(influxdb3_cache::query_cache::QueryCacheMetrics::new(Arc::new(Registry::new())));
+        let query_cache = Arc::new(QueryCacheProvider::new(query_cache_config, query_cache_metrics));
+
         let query_executor = QueryExecutorImpl::new(CreateQueryExecutorArgs {
             catalog: write_buffer.catalog(),
             write_buffer: Arc::clone(&write_buffer),
@@ -976,6 +1034,7 @@ mod tests {
             started_with_auth,
             time_provider: Arc::clone(&time_provider) as _,
             processing_engine: None,
+            query_cache,
         });
 
         (

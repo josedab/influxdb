@@ -6,6 +6,7 @@
 
 pub(crate) mod async_collections;
 pub mod chunk;
+pub mod chunk_stats;
 pub mod deleter;
 pub mod paths;
 pub mod persister;
@@ -305,6 +306,9 @@ pub struct ParquetFile {
     pub min_time: i64,
     /// max time nanos; aka the time of the newest record in the file
     pub max_time: i64,
+    /// Enhanced column statistics for pruning (optional, for backwards compatibility)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_stats: Option<chunk_stats::ChunkStatistics>,
 }
 
 impl std::hash::Hash for ParquetFile {
@@ -352,6 +356,7 @@ impl ParquetFile {
             chunk_time: 0,
             min_time: 0,
             max_time: 1,
+            column_stats: None,
         }
     }
 }
@@ -362,6 +367,8 @@ pub struct ChunkFilter<'a> {
     pub time_lower_bound_ns: Option<i64>,
     pub time_upper_bound_ns: Option<i64>,
     filters: &'a [Expr],
+    /// Column predicates for pruning based on column statistics
+    pub column_predicates: Vec<chunk_stats::ColumnPredicate>,
 }
 
 impl<'a> ChunkFilter<'a> {
@@ -463,11 +470,28 @@ impl<'a> ChunkFilter<'a> {
             (None, None)
         };
 
+        // Extract column predicates for enhanced pruning
+        let column_predicates = chunk_stats::extract_column_predicates(exprs);
+
         Ok(Self {
             time_lower_bound_ns,
             time_upper_bound_ns,
             filters: exprs,
+            column_predicates,
         })
+    }
+
+    /// Check if chunk statistics indicate the chunk may contain matching data
+    ///
+    /// Returns true if the chunk should be scanned, false if it can be pruned.
+    pub fn should_scan_chunk(&self, stats: &chunk_stats::ChunkStatistics) -> bool {
+        // First check time bounds
+        if !self.test_time_stamp_min_max(stats.min_time, stats.max_time) {
+            return false;
+        }
+
+        // Then check column predicates
+        chunk_stats::chunk_should_scan(stats, &self.column_predicates)
     }
 
     /// Test a `min` and `max` time against this filter to check if the range they define overlaps
@@ -670,6 +694,7 @@ pub(crate) mod tests {
                 chunk_time: 1123456789,
                 min_time: 11234567777,
                 max_time: 11234567788,
+                column_stats: None,
             },
             ParquetFile {
                 id: ParquetFileId::from(2),
@@ -679,6 +704,7 @@ pub(crate) mod tests {
                 chunk_time: 1123456789,
                 min_time: 11234567777,
                 max_time: 11234567788,
+                column_stats: None,
             },
         ];
         tables_1.insert(table_id_1, parquet_files_1);
@@ -713,6 +739,7 @@ pub(crate) mod tests {
                 chunk_time: 1123456789,
                 min_time: 11234567777,
                 max_time: 11234567788,
+                column_stats: None,
             },
             ParquetFile {
                 id: ParquetFileId::from(5),
@@ -722,6 +749,7 @@ pub(crate) mod tests {
                 chunk_time: 1123456789,
                 min_time: 11234567777,
                 max_time: 11234567788,
+                column_stats: None,
             },
         ];
         tables_2.insert(table_id_2, parquet_files_2);
@@ -765,6 +793,7 @@ pub(crate) mod tests {
                 chunk_time: 1123456789,
                 min_time: 11234567777,
                 max_time: 11234567788,
+                column_stats: None,
             },
             ParquetFile {
                 id: ParquetFileId::from(2),
@@ -774,6 +803,7 @@ pub(crate) mod tests {
                 chunk_time: 1123456789,
                 min_time: 11234567777,
                 max_time: 11234567788,
+                column_stats: None,
             },
         ];
         tables_1.insert(table_id_1, parquet_files_1);
@@ -793,6 +823,7 @@ pub(crate) mod tests {
                 chunk_time: 1123456789,
                 min_time: 11234567777,
                 max_time: 11234567788,
+                column_stats: None,
             },
             ParquetFile {
                 id: ParquetFileId::from(5),
@@ -802,6 +833,7 @@ pub(crate) mod tests {
                 chunk_time: 1123456789,
                 min_time: 11234567777,
                 max_time: 11234567788,
+                column_stats: None,
             },
         ];
         tables_2.insert(table_id_2, parquet_files_2);

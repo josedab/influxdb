@@ -1,12 +1,18 @@
 use crate::chunk::BufferChunk;
+use crate::chunk_stats::{self, ChunkStatistics};
 use crate::paths::ParquetFilePath;
 use crate::persister::Persister;
 use crate::write_buffer::persisted_files::PersistedFiles;
 use crate::write_buffer::table_buffer::TableBuffer;
 use crate::{ChunkFilter, ParquetFile, ParquetFileId, PersistedSnapshot, PersistedSnapshotVersion};
 use anyhow::Context;
+use arrow::array::{
+    Array, AsArray, BooleanArray, Float64Array, Int64Array, StringArray, UInt64Array,
+};
+use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
+use datafusion::common::ScalarValue;
 use data_types::{ChunkId, ChunkOrder, PartitionHashId, PartitionKey, TimestampMinMax};
 use datafusion::catalog::Session;
 use datafusion::common::DataFusionError;
@@ -311,6 +317,7 @@ impl QueryableBuffer {
                     let SortDedupePersistSummary {
                         file_size_bytes,
                         file_meta_data,
+                        column_stats,
                     } = sort_dedupe_persist(
                         persist_job,
                         persister,
@@ -337,6 +344,7 @@ impl QueryableBuffer {
                         chunk_time,
                         min_time,
                         max_time,
+                        column_stats,
                     };
 
                     {
@@ -534,13 +542,150 @@ struct PersistJob {
 pub(crate) struct SortDedupePersistSummary {
     pub file_size_bytes: u64,
     pub file_meta_data: FileMetaData,
+    /// Enhanced column statistics for query pruning
+    pub column_stats: Option<ChunkStatistics>,
 }
 
 impl SortDedupePersistSummary {
-    fn new(file_size_bytes: u64, file_meta_data: FileMetaData) -> Self {
+    fn new(
+        file_size_bytes: u64,
+        file_meta_data: FileMetaData,
+        column_stats: Option<ChunkStatistics>,
+    ) -> Self {
         Self {
             file_size_bytes,
             file_meta_data,
+            column_stats,
+        }
+    }
+}
+
+/// Collect statistics from record batches for a chunk
+fn collect_chunk_statistics(
+    batches: &[RecordBatch],
+    timestamp_min_max: TimestampMinMax,
+) -> ChunkStatistics {
+    let mut stats = ChunkStatistics::new();
+    stats.min_time = timestamp_min_max.min;
+    stats.max_time = timestamp_min_max.max;
+
+    for batch in batches {
+        stats.increment_rows(batch.num_rows());
+
+        // Process each column
+        for (col_idx, field) in batch.schema().fields().iter().enumerate() {
+            let column = batch.column(col_idx);
+            let col_name = field.name();
+            let col_stats = stats.get_or_create_column(col_name);
+
+            // Update null count
+            col_stats.null_count += column.null_count();
+
+            // Update min/max based on column type
+            match field.data_type() {
+                DataType::Int64 => {
+                    if let Some(arr) = column.as_any().downcast_ref::<Int64Array>() {
+                        update_int64_stats(arr, col_stats);
+                    }
+                }
+                DataType::UInt64 => {
+                    if let Some(arr) = column.as_any().downcast_ref::<UInt64Array>() {
+                        update_uint64_stats(arr, col_stats);
+                    }
+                }
+                DataType::Float64 => {
+                    if let Some(arr) = column.as_any().downcast_ref::<Float64Array>() {
+                        update_float64_stats(arr, col_stats);
+                    }
+                }
+                DataType::Utf8 => {
+                    if let Some(arr) = column.as_any().downcast_ref::<StringArray>() {
+                        update_string_stats(arr, col_stats);
+                    }
+                }
+                DataType::Boolean => {
+                    if let Some(arr) = column.as_any().downcast_ref::<BooleanArray>() {
+                        update_bool_stats(arr, col_stats);
+                    }
+                }
+                DataType::Dictionary(_, value_type) if **value_type == DataType::Utf8 => {
+                    // Tag columns are stored as dictionary-encoded strings
+                    if let Some(dict_arr) = column.as_any_dictionary_opt() {
+                        let values = dict_arr.values();
+                        if let Some(str_arr) = values.as_any().downcast_ref::<StringArray>() {
+                            update_string_stats(str_arr, col_stats);
+                            // Initialize bloom filter for tag columns if not already done
+                            if col_stats.bloom_filter.is_none() {
+                                col_stats.init_bloom_filter(str_arr.len().max(10), 0.01, 1024);
+                            }
+                            // Add values to bloom filter
+                            for i in 0..str_arr.len() {
+                                if !str_arr.is_null(i) {
+                                    if let Some(v) = str_arr.value(i).into() {
+                                        if let Some(ref mut bloom) = col_stats.bloom_filter {
+                                            bloom.insert(v);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                DataType::Timestamp(_, _) => {
+                    // Timestamps are handled separately via timestamp_min_max
+                }
+                _ => {
+                    // Skip other types for now
+                }
+            }
+        }
+    }
+
+    stats
+}
+
+fn update_int64_stats(arr: &Int64Array, col_stats: &mut chunk_stats::ColumnStatistics) {
+    for i in 0..arr.len() {
+        if !arr.is_null(i) {
+            let value = arr.value(i);
+            col_stats.update_i64(value);
+        }
+    }
+}
+
+fn update_uint64_stats(arr: &UInt64Array, col_stats: &mut chunk_stats::ColumnStatistics) {
+    for i in 0..arr.len() {
+        if !arr.is_null(i) {
+            let value = arr.value(i);
+            col_stats.update_u64(value);
+        }
+    }
+}
+
+fn update_float64_stats(arr: &Float64Array, col_stats: &mut chunk_stats::ColumnStatistics) {
+    for i in 0..arr.len() {
+        if !arr.is_null(i) {
+            let value = arr.value(i);
+            col_stats.update_f64(value);
+        }
+    }
+}
+
+fn update_string_stats(arr: &StringArray, col_stats: &mut chunk_stats::ColumnStatistics) {
+    for i in 0..arr.len() {
+        if !arr.is_null(i) {
+            let value = arr.value(i);
+            let scalar = ScalarValue::Utf8(Some(value.to_string()));
+            col_stats.update(&scalar);
+        }
+    }
+}
+
+fn update_bool_stats(arr: &BooleanArray, col_stats: &mut chunk_stats::ColumnStatistics) {
+    for i in 0..arr.len() {
+        if !arr.is_null(i) {
+            let value = arr.value(i);
+            col_stats.update_bool(value);
         }
     }
 }
@@ -607,6 +752,9 @@ async fn sort_dedupe_persist(
         .await
         .context("failed to execute the sort and deduplication of chunked data from the buffer")?;
 
+    // Collect enhanced column statistics from the deduplicated data
+    let column_stats = collect_chunk_statistics(&data, persist_job.timestamp_min_max);
+
     // keep attempting to persist forever. If we can't reach the object store, we'll stop accepting
     // writes elsewhere in the system, so we need to keep trying to persist.
     loop {
@@ -625,7 +773,11 @@ async fn sort_dedupe_persist(
                     );
                     parquet_cache_oracle.register(cache_request);
                 }
-                return Ok(SortDedupePersistSummary::new(size_bytes, parquet_meta));
+                return Ok(SortDedupePersistSummary::new(
+                    size_bytes,
+                    parquet_meta,
+                    Some(column_stats),
+                ));
             }
             Err(e) => {
                 error!(

@@ -555,6 +555,7 @@ mod tests {
                 chunk_time: 5,
                 min_time: 0,
                 max_time: 1,
+                column_stats: None,
             },
         );
         persister

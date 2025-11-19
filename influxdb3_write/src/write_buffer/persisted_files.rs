@@ -145,7 +145,20 @@ impl PersistedFiles {
             .cloned()
             .unwrap_or_default()
             .into_iter()
-            .filter(|file| filter.test_time_stamp_min_max(file.min_time, file.max_time))
+            .filter(|file| {
+                // First check time bounds
+                if !filter.test_time_stamp_min_max(file.min_time, file.max_time) {
+                    return false;
+                }
+
+                // Then check column predicates if column stats are available
+                if let Some(ref stats) = file.column_stats {
+                    crate::chunk_stats::chunk_should_scan(stats, &filter.column_predicates)
+                } else {
+                    // No column stats available, can't prune
+                    true
+                }
+            })
             .collect::<Vec<_>>();
 
         files.sort_by(|a, b| b.min_time.cmp(&a.min_time));

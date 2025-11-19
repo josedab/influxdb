@@ -248,6 +248,22 @@ pub struct NoopDetails {
 pub enum WalOp {
     Write(WriteBatch),
     Noop(NoopDetails),
+    /// Catalog schema updates to be persisted asynchronously.
+    /// Contains serialized CatalogBatch data for recovery.
+    CatalogUpdate(CatalogUpdateOp),
+}
+
+/// Operation containing catalog schema updates for async persistence.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CatalogUpdateOp {
+    /// Serialized CatalogBatch data
+    pub catalog_batch_bytes: Vec<u8>,
+    /// Database ID this update applies to
+    pub database_id: DbId,
+    /// Database name for reference
+    pub database_name: Arc<str>,
+    /// Catalog sequence number when this update was created
+    pub catalog_sequence: u64,
 }
 
 impl PartialOrd for WalOp {
@@ -266,6 +282,10 @@ impl Ord for WalOp {
             // when there are no other ops in wal buffer.
             (_, WalOp::Noop(_)) => Ordering::Equal,
             (WalOp::Noop(_), _) => Ordering::Equal,
+            // CatalogUpdate ops should stay in order
+            (WalOp::CatalogUpdate(_), WalOp::CatalogUpdate(_)) => Ordering::Equal,
+            (WalOp::CatalogUpdate(_), _) => Ordering::Equal,
+            (_, WalOp::CatalogUpdate(_)) => Ordering::Equal,
         }
     }
 }
@@ -275,6 +295,14 @@ impl WalOp {
         match self {
             WalOp::Write(w) => Some(w),
             WalOp::Noop(_) => None,
+            WalOp::CatalogUpdate(_) => None,
+        }
+    }
+
+    pub fn as_catalog_update(&self) -> Option<&CatalogUpdateOp> {
+        match self {
+            WalOp::CatalogUpdate(c) => Some(c),
+            WalOp::Write(_) | WalOp::Noop(_) => None,
         }
     }
 }

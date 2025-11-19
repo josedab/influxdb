@@ -328,6 +328,43 @@ pub struct Config {
     )]
     pub snapshotted_wal_files_to_keep: u64,
 
+    /// Enable asynchronous catalog schema updates.
+    ///
+    /// When enabled, schema changes (new tables, columns) are applied in-memory immediately
+    /// and written to WAL, with persistence to object storage happening asynchronously.
+    /// This reduces write latency for workloads with schema evolution.
+    #[clap(
+        long = "catalog-async-enabled",
+        env = "INFLUXDB3_CATALOG_ASYNC_ENABLED",
+        default_value_t = true,
+        action
+    )]
+    pub catalog_async_enabled: bool,
+
+    /// Interval for batching and persisting async catalog updates.
+    ///
+    /// Schema updates are batched during this interval before being persisted to object storage.
+    /// Shorter intervals mean more frequent persistence but higher object store usage.
+    #[clap(
+        long = "catalog-persist-interval",
+        env = "INFLUXDB3_CATALOG_PERSIST_INTERVAL",
+        default_value = "100ms",
+        action
+    )]
+    pub catalog_persist_interval: humantime::Duration,
+
+    /// Maximum number of pending catalog updates before forcing persistence.
+    ///
+    /// If the number of pending schema updates exceeds this value, a persistence
+    /// operation is triggered immediately regardless of the persist interval.
+    #[clap(
+        long = "catalog-max-pending-updates",
+        env = "INFLUXDB3_CATALOG_MAX_PENDING_UPDATES",
+        default_value = "100",
+        action
+    )]
+    pub catalog_max_pending_updates: usize,
+
     // TODO - tune this default:
     /// The size of the query log. Up to this many queries will remain in the log before
     /// old queries are evicted to make room for new ones.

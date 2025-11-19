@@ -490,8 +490,45 @@ impl BufferState {
 
     pub fn buffer_write_ops(&mut self, ops: &[WalOp]) {
         for op in ops {
-            if let WalOp::Write(write_batch) = op {
-                self.add_write_batch(write_batch);
+            match op {
+                WalOp::Write(write_batch) => {
+                    self.add_write_batch(write_batch);
+                }
+                WalOp::CatalogUpdate(catalog_update) => {
+                    // Apply catalog updates from WAL during recovery
+                    match serde_json::from_slice::<influxdb3_catalog::log::versions::v4::CatalogBatch>(
+                        &catalog_update.catalog_batch_bytes
+                    ) {
+                        Ok(batch) => {
+                            // Apply to the in-memory catalog
+                            let next_seq = influxdb3_catalog::catalog::CatalogSequenceNumber::new(
+                                catalog_update.catalog_sequence
+                            ).next();
+                            if let Err(e) = self.catalog.inner.write().apply_catalog_batch(&batch, next_seq) {
+                                observability_deps::tracing::error!(
+                                    error = %e,
+                                    database_id = %catalog_update.database_id,
+                                    "Failed to apply catalog update from WAL during recovery"
+                                );
+                            } else {
+                                observability_deps::tracing::debug!(
+                                    database_id = %catalog_update.database_id,
+                                    catalog_sequence = catalog_update.catalog_sequence,
+                                    "Applied catalog update from WAL during recovery"
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            observability_deps::tracing::error!(
+                                error = %e,
+                                "Failed to deserialize catalog batch from WAL"
+                            );
+                        }
+                    }
+                }
+                WalOp::Noop(_) => {
+                    // No-op, nothing to buffer
+                }
             }
         }
     }

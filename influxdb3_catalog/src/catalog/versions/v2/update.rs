@@ -182,6 +182,102 @@ impl Catalog {
         }
     }
 
+    /// Apply a catalog transaction in-memory without persisting to object storage.
+    ///
+    /// This is used for async catalog updates where the changes are applied immediately
+    /// in-memory and written to WAL, with persistence happening asynchronously.
+    ///
+    /// Returns the CatalogBatch that was applied (for inclusion in WAL and async persistence),
+    /// along with the sequence number after the update.
+    pub async fn apply_pending(
+        &self,
+        txn: DatabaseCatalogTransaction,
+    ) -> Result<Prompt<(CatalogBatch, CatalogSequenceNumber)>> {
+        let seq = txn.sequence_number();
+        let (batch, _) = txn.catalog_batch();
+
+        // If the batch has no operations, return early
+        if batch.n_ops() == 0 {
+            return Ok(Prompt::Success((batch, seq)));
+        }
+
+        match self.get_permit_and_verify_catalog_batch(batch.clone(), seq).await {
+            Prompt::Success((ordered_batch, permit)) => {
+                // Apply to in-memory catalog without persisting
+                self.apply_ordered_catalog_batch(&ordered_batch, &permit);
+                self.background_checkpoint(&ordered_batch);
+
+                // Broadcast the update so other components know about it
+                self.broadcast_update(ordered_batch.clone().into_batch()).await?;
+
+                Ok(Prompt::Success((batch, self.sequence_number())))
+            }
+            Prompt::Retry(_) => Ok(Prompt::Retry(())),
+        }
+    }
+
+    /// Persist a CatalogBatch to object storage.
+    ///
+    /// This is used by the async catalog update worker to persist batches that were
+    /// previously applied in-memory. The batch is already applied to the catalog,
+    /// so this just handles the object store persistence.
+    pub async fn persist_catalog_batch(&self, batch: CatalogBatch) -> Result<()> {
+        // Get the permit for writing
+        let permit = CATALOG_WRITE_PERMIT.lock().await;
+
+        // Create an ordered batch with the next sequence number
+        let next_sequence = self.sequence_number().next();
+        let ordered_batch = OrderedCatalogBatch::new(batch, next_sequence);
+
+        // Persist to object store
+        match self
+            .store
+            .persist_catalog_sequenced_log(&ordered_batch)
+            .await?
+        {
+            PersistCatalogResult::Success => {
+                debug!(sequence = next_sequence.get(), "Persisted catalog batch to object store");
+                Ok(())
+            }
+            PersistCatalogResult::AlreadyExists => {
+                // The batch was already persisted (possibly by another node in a cluster)
+                // This is okay for async updates since the changes are already in the WAL
+                debug!(
+                    sequence = next_sequence.get(),
+                    "Catalog batch already exists in object store"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Apply a CatalogBatch from WAL during recovery.
+    ///
+    /// This is used during WAL replay to apply catalog updates that were written
+    /// to the WAL but may not have been persisted to object storage yet.
+    pub async fn apply_catalog_batch_from_wal(
+        &self,
+        batch: CatalogBatch,
+    ) -> Result<CatalogSequenceNumber> {
+        let permit = CATALOG_WRITE_PERMIT.lock().await;
+        let next_sequence = *permit;
+
+        let ordered_batch = OrderedCatalogBatch::new(batch, next_sequence);
+
+        // Apply to in-memory catalog
+        let mut inner = self.inner.write();
+        inner
+            .apply_catalog_batch(ordered_batch.batch(), next_sequence)
+            .map_err(|e| {
+                error!(error = %e, "Failed to apply catalog batch from WAL");
+                e
+            })?;
+
+        drop(inner);
+
+        Ok(next_sequence)
+    }
+
     pub async fn set_gen1_duration(&self, duration: Duration) -> Result<OrderedCatalogBatch> {
         info!(duration_ns = duration.as_nanos(), "set gen1 duration");
         self.catalog_update_with_retry(|| {

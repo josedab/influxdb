@@ -307,6 +307,39 @@ impl WriteValidator<LinesParsed> {
         }
     }
 
+    /// Apply catalog changes in-memory without persisting to object storage.
+    ///
+    /// This is used for async catalog updates where schema changes are applied immediately
+    /// and written to WAL, with object storage persistence happening asynchronously.
+    ///
+    /// Returns the CatalogBatch that was applied (for inclusion in WAL and async persistence).
+    pub async fn commit_catalog_changes_async(
+        self,
+    ) -> Result<Prompt<(WriteValidator<CatalogChangesCommitted>, influxdb3_catalog::log::versions::v4::CatalogBatch)>> {
+        let db_schema = self.state.txn.db_schema();
+        let db_id = db_schema.id;
+        let db_name = Arc::clone(&db_schema.name);
+
+        match self.state.catalog.apply_pending(self.state.txn).await? {
+            Prompt::Success((catalog_batch, catalog_sequence)) => {
+                Ok(Prompt::Success((
+                    WriteValidator {
+                        state: CatalogChangesCommitted {
+                            catalog_sequence,
+                            db_id,
+                            db_name,
+                            lines: self.state.lines,
+                            bytes: self.state.bytes,
+                            errors: self.state.errors,
+                        },
+                    },
+                    catalog_batch,
+                )))
+            }
+            Prompt::Retry(_) => Ok(Prompt::Retry(())),
+        }
+    }
+
     pub fn ignore_catalog_changes_and_convert_lines_to_buffer(
         self,
         gen1_duration: Gen1Duration,

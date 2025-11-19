@@ -1,5 +1,6 @@
 //! Implementation of an in-memory buffer for writes that persists data into a wal if it is configured.
 
+pub mod async_catalog;
 mod metrics;
 pub mod persisted_files;
 pub mod queryable_buffer;
@@ -16,6 +17,7 @@ use crate::{
     chunk::ParquetChunk,
     persister::{Persister, PersisterError},
     write_buffer::{
+        async_catalog::{AsyncCatalogConfig, AsyncCatalogMetrics, SchemaUpdateSender, create_schema_update_channel, start_schema_update_worker},
         persisted_files::PersistedFiles, queryable_buffer::QueryableBuffer,
         validator::WriteValidator,
     },
@@ -168,6 +170,12 @@ pub struct WriteBufferImpl {
     last_cache: Arc<LastCacheProvider>,
     /// The number of files we will accept for a query
     query_file_limit: usize,
+    /// Configuration for async catalog updates
+    async_catalog_config: AsyncCatalogConfig,
+    /// Sender for async catalog updates
+    schema_update_sender: Option<SchemaUpdateSender>,
+    /// Metrics for async catalog updates
+    async_catalog_metrics: Arc<AsyncCatalogMetrics>,
 }
 
 /// The maximum number of snapshots to load on start
@@ -189,6 +197,7 @@ pub struct WriteBufferImplArgs {
     pub n_snapshots_to_load_on_start: usize,
     pub shutdown: ShutdownToken,
     pub wal_replay_concurrency_limit: usize,
+    pub async_catalog_config: AsyncCatalogConfig,
 }
 
 impl WriteBufferImpl {
@@ -208,6 +217,7 @@ impl WriteBufferImpl {
             n_snapshots_to_load_on_start,
             shutdown,
             wal_replay_concurrency_limit,
+            async_catalog_config,
         }: WriteBufferImplArgs,
     ) -> Result<Arc<Self>> {
         // load snapshots and replay the wal into the in memory buffer
@@ -261,6 +271,23 @@ impl WriteBufferImpl {
         })
         .await?;
 
+        // Initialize async catalog metrics
+        let async_catalog_metrics = Arc::new(AsyncCatalogMetrics::new(&metric_registry));
+
+        // Create schema update worker and sender if async mode is enabled
+        let schema_update_sender = if async_catalog_config.enabled {
+            let (worker, sender) = create_schema_update_channel(
+                Arc::clone(&catalog),
+                async_catalog_config.clone(),
+                Arc::clone(&async_catalog_metrics),
+            );
+            // Start the background worker
+            start_schema_update_worker(worker, shutdown);
+            Some(sender)
+        } else {
+            None
+        };
+
         let result = Arc::new(Self {
             catalog,
             parquet_cache,
@@ -273,6 +300,9 @@ impl WriteBufferImpl {
             buffer: queryable_buffer,
             metrics: WriteMetrics::new(&metric_registry),
             query_file_limit: query_file_limit.unwrap_or(432),
+            async_catalog_config,
+            schema_update_sender,
+            async_catalog_metrics,
         });
         Ok(result)
     }
@@ -298,24 +328,66 @@ impl WriteBufferImpl {
 
         // NOTE(trevor/catalog-refactor): should there be some retry limit or timeout?
         loop {
-            // validated lines will update the in-memory catalog, ensuring that all write operations
-            // past this point will be infallible
-            let result = match WriteValidator::initialize(db_name.clone(), self.catalog())?
-                .v1_parse_lines_and_catalog_updates(lp, accept_partial, ingest_time, precision)?
-                .commit_catalog_changes()
-                .await?
-            {
-                Prompt::Success(r) => r.convert_lines_to_buffer(self.wal_config.gen1_duration),
-                Prompt::Retry(_) => {
-                    debug!("retrying write_lp after attempted commit");
-                    continue;
+            let validator = WriteValidator::initialize(db_name.clone(), self.catalog())?
+                .v1_parse_lines_and_catalog_updates(lp, accept_partial, ingest_time, precision)?;
+
+            // Choose async or sync catalog commit based on configuration
+            let (result, catalog_batch) = if self.async_catalog_config.enabled && self.schema_update_sender.is_some() {
+                // Async mode: apply in-memory immediately, persist asynchronously
+                match validator.commit_catalog_changes_async().await? {
+                    Prompt::Success((committed_validator, batch)) => {
+                        let result = committed_validator.convert_lines_to_buffer(self.wal_config.gen1_duration);
+                        // Only include non-empty batches
+                        let batch_opt = if batch.n_ops() > 0 { Some(batch) } else { None };
+                        (result, batch_opt)
+                    }
+                    Prompt::Retry(_) => {
+                        debug!("retrying write_lp after attempted async commit");
+                        continue;
+                    }
+                }
+            } else {
+                // Sync mode: persist catalog changes synchronously
+                match validator.commit_catalog_changes().await? {
+                    Prompt::Success(r) => {
+                        let result = r.convert_lines_to_buffer(self.wal_config.gen1_duration);
+                        (result, None)
+                    }
+                    Prompt::Retry(_) => {
+                        debug!("retrying write_lp after attempted commit");
+                        continue;
+                    }
                 }
             };
 
             // Only buffer to the WAL if there are actually writes in the batch; it
             // is possible to get empty writes with `accept_partial`:
             if result.line_count > 0 {
-                let ops = vec![WalOp::Write(result.valid_data)];
+                let mut ops = vec![WalOp::Write(result.valid_data)];
+
+                // If we have catalog updates in async mode, include them in the WAL
+                if let Some(batch) = catalog_batch {
+                    // Serialize the catalog batch for WAL storage
+                    let catalog_batch_bytes = serde_json::to_vec(&batch)
+                        .map_err(|e| Error::AnyhowError(anyhow::anyhow!("Failed to serialize catalog batch: {}", e)))?;
+
+                    let db_batch = batch.as_database().expect("Expected database batch for write operation");
+                    let catalog_update_op = influxdb3_wal::CatalogUpdateOp {
+                        catalog_batch_bytes,
+                        database_id: db_batch.database_id,
+                        database_name: Arc::clone(&db_batch.database_name),
+                        catalog_sequence: self.catalog.sequence_number().get(),
+                    };
+                    ops.push(WalOp::CatalogUpdate(catalog_update_op));
+
+                    // Queue for async persistence
+                    if let Some(sender) = &self.schema_update_sender {
+                        // We don't await here - just queue it for background processing
+                        // If the send fails, the update is still in the WAL and will be recovered
+                        let _ = sender.send(batch.clone()).await;
+                        self.async_catalog_metrics.record_applied();
+                    }
+                }
 
                 if no_sync {
                     self.wal.write_ops_unconfirmed(ops).await?;

@@ -1,0 +1,115 @@
+%% InfluxDB 3 Core - Architecture Overview
+%% Commit: 33d88efddebf9b45eb2d3377f92d1d82e69ed2a1
+
+graph TB
+    subgraph "Client Layer"
+        CLI[CLI Tools]
+        HTTP[HTTP Clients]
+        GRPC[gRPC/Flight Clients]
+    end
+
+    subgraph "API Layer"
+        direction TB
+        SERVER[influxdb3_server]
+
+        subgraph "HTTP Endpoints"
+            WRITE_API[Write APIs<br/>v1/v2/v3]
+            QUERY_API[Query APIs<br/>SQL/InfluxQL]
+            MGMT_API[Management APIs<br/>Create/Delete/Show]
+            HEALTH[Health/Metrics]
+        end
+
+        FLIGHT[Flight SQL<br/>gRPC Service]
+    end
+
+    subgraph "Business Logic Layer"
+        QUERY_EXEC[influxdb3_query_executor<br/>Query Planning & Execution]
+        WRITE_BUF[influxdb3_write<br/>Write Buffer & Persistence]
+        PROC_ENGINE[influxdb3_processing_engine<br/>Python Plugins]
+    end
+
+    subgraph "Core Services"
+        CATALOG[influxdb3_catalog<br/>Schema & Metadata]
+        WAL_SVC[influxdb3_wal<br/>Write-Ahead Log]
+        CACHE[influxdb3_cache<br/>Last/Distinct/Parquet]
+        AUTH[influxdb3_authz<br/>Authentication]
+    end
+
+    subgraph "Data Layer"
+        BUFFER[In-Memory Buffer<br/>Hot Data]
+        PARQUET[Parquet Files<br/>Persistent Storage]
+    end
+
+    subgraph "Storage Backend"
+        OBJ_STORE[Object Store<br/>S3/GCS/Azure/Local]
+    end
+
+    subgraph "External Services"
+        PYTHON[Python VM<br/>PyO3]
+        DATAFUSION[DataFusion<br/>Query Engine]
+        ARROW[Apache Arrow<br/>Columnar Format]
+    end
+
+    %% Client connections
+    CLI --> SERVER
+    HTTP --> SERVER
+    GRPC --> FLIGHT
+
+    %% API routing
+    SERVER --> WRITE_API
+    SERVER --> QUERY_API
+    SERVER --> MGMT_API
+    SERVER --> HEALTH
+    SERVER --> FLIGHT
+
+    %% API to business logic
+    WRITE_API --> WRITE_BUF
+    QUERY_API --> QUERY_EXEC
+    MGMT_API --> CATALOG
+    FLIGHT --> QUERY_EXEC
+
+    %% Business logic dependencies
+    QUERY_EXEC --> CATALOG
+    QUERY_EXEC --> WRITE_BUF
+    QUERY_EXEC --> CACHE
+    QUERY_EXEC --> DATAFUSION
+
+    WRITE_BUF --> WAL_SVC
+    WRITE_BUF --> CATALOG
+    WRITE_BUF --> CACHE
+    WRITE_BUF --> BUFFER
+
+    PROC_ENGINE --> WRITE_BUF
+    PROC_ENGINE --> PYTHON
+
+    %% Core services to storage
+    WAL_SVC --> OBJ_STORE
+    CATALOG --> OBJ_STORE
+    BUFFER --> PARQUET
+    PARQUET --> OBJ_STORE
+
+    %% External integrations
+    DATAFUSION --> ARROW
+    BUFFER --> ARROW
+    PARQUET --> ARROW
+
+    %% Authentication
+    SERVER --> AUTH
+    AUTH --> CATALOG
+
+    %% Styling
+    classDef clientLayer fill:#e1f5fe,stroke:#01579b
+    classDef apiLayer fill:#f3e5f5,stroke:#4a148c
+    classDef businessLayer fill:#e8f5e9,stroke:#1b5e20
+    classDef coreLayer fill:#fff3e0,stroke:#e65100
+    classDef dataLayer fill:#fce4ec,stroke:#880e4f
+    classDef storageLayer fill:#f5f5f5,stroke:#424242
+    classDef externalLayer fill:#e0f2f1,stroke:#004d40
+
+    class CLI,HTTP,GRPC clientLayer
+    class SERVER,WRITE_API,QUERY_API,MGMT_API,HEALTH,FLIGHT apiLayer
+    class QUERY_EXEC,WRITE_BUF,PROC_ENGINE businessLayer
+    class CATALOG,WAL_SVC,CACHE,AUTH coreLayer
+    class BUFFER,PARQUET dataLayer
+    class OBJ_STORE storageLayer
+    class PYTHON,DATAFUSION,ARROW externalLayer

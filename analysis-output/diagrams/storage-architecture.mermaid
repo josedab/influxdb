@@ -1,0 +1,85 @@
+%% InfluxDB 3 Core - Storage Architecture
+%% Commit: 33d88efddebf9b45eb2d3377f92d1d82e69ed2a1
+
+graph TB
+    subgraph "Storage Tiers"
+        subgraph "Tier 1: In-Memory Buffer"
+            BUF[QueryableBuffer]
+            TB1[TableBuffer<br/>Database A]
+            TB2[TableBuffer<br/>Database B]
+
+            BUF --> TB1
+            BUF --> TB2
+
+            subgraph "Per-Table Structure"
+                TC1[MutableTableChunk<br/>00:00-00:10]
+                TC2[MutableTableChunk<br/>00:10-00:20]
+                TC3[MutableTableChunk<br/>00:20-00:30]
+            end
+
+            TB1 --> TC1
+            TB1 --> TC2
+            TB1 --> TC3
+        end
+
+        subgraph "Tier 2: Write-Ahead Log"
+            WAL[WalObjectStore]
+            WF1[wal/000001.wal]
+            WF2[wal/000002.wal]
+            WF3[wal/000003.wal]
+
+            WAL --> WF1
+            WAL --> WF2
+            WAL --> WF3
+        end
+
+        subgraph "Tier 3: Parquet Storage"
+            SNAP[PersistedFiles]
+
+            subgraph "File Organization"
+                DB[dbs/db_id/]
+                TBL[table_id/]
+                DATE[2025-01-15/]
+                HOUR[14-30/]
+                FILE[000042.parquet]
+            end
+
+            SNAP --> DB
+            DB --> TBL
+            TBL --> DATE
+            DATE --> HOUR
+            HOUR --> FILE
+        end
+    end
+
+    subgraph "Object Storage Backend"
+        OBJ[object_store crate]
+        S3[AWS S3]
+        GCS[Google Cloud Storage]
+        AZR[Azure Blob Storage]
+        LOCAL[Local Filesystem]
+
+        OBJ --> S3
+        OBJ --> GCS
+        OBJ --> AZR
+        OBJ --> LOCAL
+    end
+
+    subgraph "Metadata"
+        CAT[Catalog<br/>Schema & Tables]
+        META[Snapshot Metadata<br/>JSON]
+    end
+
+    %% Data flow
+    BUF --> WAL
+    WAL --> SNAP
+    WAL --> OBJ
+    SNAP --> OBJ
+    CAT --> OBJ
+    META --> OBJ
+
+    %% Styling
+    style BUF fill:#e8f5e9
+    style WAL fill:#fff3e0
+    style SNAP fill:#fce4ec
+    style OBJ fill:#e3f2fd

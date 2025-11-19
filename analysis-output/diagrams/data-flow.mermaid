@@ -1,0 +1,40 @@
+%% InfluxDB 3 Core - Data Flow Diagrams
+%% Commit: 33d88efddebf9b45eb2d3377f92d1d82e69ed2a1
+
+%% ===========================================
+%% WRITE PATH
+%% ===========================================
+
+graph TB
+    subgraph "Write Path"
+        W1[HTTP Request<br/>Line Protocol]
+        W2[Parse & Validate<br/>influxdb3_write/validator.rs]
+        W3[Schema Check<br/>influxdb3_catalog]
+        W4[Create WriteBatch<br/>influxdb3_wal/lib.rs]
+        W5[Write to WAL<br/>Object Storage]
+        W6[Buffer in Memory<br/>QueryableBuffer]
+        W7[Notify Listeners<br/>WalFileNotifier]
+        W8[Background: Snapshot<br/>Periodic Flush]
+        W9[Serialize to Parquet<br/>influxdb3_write/persister.rs]
+        W10[Update Metadata<br/>PersistedSnapshot]
+        W11[Cleanup WAL<br/>Delete Old Files]
+        W12[HTTP Response<br/>Success + Stats]
+
+        W1 --> W2
+        W2 --> W3
+        W3 --> W4
+        W4 --> W5
+        W5 --> W6
+        W6 --> W7
+        W7 --> W12
+
+        W6 -.-> W8
+        W8 --> W9
+        W9 --> W10
+        W10 --> W11
+    end
+
+    style W1 fill:#e3f2fd
+    style W12 fill:#e8f5e9
+    style W5 fill:#fff3e0
+    style W9 fill:#fce4ec

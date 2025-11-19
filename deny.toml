@@ -3,7 +3,10 @@
 
 [advisories]
 version = 2
+vulnerability = "deny"
+unmaintained = "warn"
 yanked = "deny"
+notice = "warn"
 ignore = [
     # paste crate is no longer maintained, but it is past 1.0
     # Keep this here until our transisent dependencies no longer
@@ -14,7 +17,10 @@ git-fetch-with-cli = true
 
 [licenses]
 version = 2
+unlicensed = "deny"
+copyleft = "warn"
 unused-allowed-license = "warn"
+confidence-threshold = 0.8
 allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
@@ -45,11 +51,17 @@ license-files = [
     { path = "LICENSE", hash = 0xbd0eed23 },
 ]
 
+[sources]
+unknown-registry = "deny"
+unknown-git = "warn"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
 [sources.allow-org]
 github = ["influxdata"]
 
 [bans]
 multiple-versions = "allow"
+highlight = "all"
 deny = [
     # We are using rustls as the TLS implementation, so we shouldn't be linking
     # in OpenSSL too.

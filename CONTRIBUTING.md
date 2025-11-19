@@ -214,3 +214,53 @@ The [default profiles][cargo-default-profiles] supported by `cargo` can also be 
 [rustup]: https://www.rust-lang.org/tools/install
 [protoc]: https://github.com/protocolbuffers/protobuf#protobuf-compiler-installation
 [cargo-default-profiles]: https://doc.rust-lang.org/cargo/reference/profiles.html
+
+## Security Vulnerability Response
+
+InfluxDB 3 uses automated security scanning with `cargo-audit` and `cargo-deny` to detect vulnerabilities in dependencies. When vulnerabilities are detected, follow this response process:
+
+### Severity Levels and Response Times
+
+| Severity | CI Behavior | Response Time | Action Required |
+|----------|-------------|---------------|-----------------|
+| **Critical/High** | Block PRs | Fix within 24 hours | Immediate patch or mitigation |
+| **Medium** | Block PRs | Fix within 1 week | Scheduled patch |
+| **Low** | Warn only | Fix in next release | Track in backlog |
+| **Unmaintained** | Warn only | Evaluate within 1 month | Find alternatives |
+
+### Response Process
+
+1. **Detection**: Automated scans run on every PR, push to main, and daily at midnight UTC
+2. **Triage**: Review the advisory to understand impact and exploitability in our usage
+3. **Mitigation**:
+   - Update the affected dependency if a patched version exists
+   - If no patch is available, evaluate workarounds or temporary ignores with justification
+4. **Documentation**: Record ignored advisories in `deny.toml` with clear justification
+
+### Running Security Scans Locally
+
+To run security scans locally before submitting a PR:
+
+```shell
+# Install the tools
+cargo install cargo-audit cargo-deny --locked
+
+# Run cargo-audit to check for known vulnerabilities
+cargo audit
+
+# Run cargo-deny to check licenses, bans, and sources
+cargo deny check
+```
+
+### Ignoring Advisories
+
+If an advisory is not applicable to our usage (e.g., we don't use the affected feature), you can temporarily ignore it in `deny.toml`:
+
+```toml
+[advisories]
+ignore = [
+    "RUSTSEC-XXXX-XXXX",  # Explanation of why this is safe to ignore
+]
+```
+
+Always include a comment explaining why the advisory is safe to ignore and when it should be revisited.

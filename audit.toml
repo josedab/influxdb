@@ -1,0 +1,11 @@
+[advisories]
+db-path = "~/.cargo/advisory-db"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+vulnerability = "deny"
+unmaintained = "warn"
+yanked = "warn"
+notice = "warn"
+
+[advisories.ignore]
+# Temporarily ignore specific advisories with justification
+# "RUSTSEC-2023-XXXX" = "Waiting for upstream fix, not exploitable in our usage"
